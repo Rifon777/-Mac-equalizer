@@ -13,6 +13,7 @@ cat > "$TMP/EQ.swift" <<'SWIFT'
 import SwiftUI
 import CoreAudio
 import Carbon.HIToolbox
+import Accelerate
 
 let layouts: [Int: [Double]] = [
     5: [60, 230, 910, 3600, 14000],
@@ -83,10 +84,13 @@ final class Engine {
     private var snap = true
     var heard = false
     var peakL: Float = 0, peakR: Float = 0
+    let ring = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    var head = 0
     private var count = 8, bandCount = 8
     private var freqs = layouts[8]!
 
     init() {
+        ring.initialize(repeating: 0, count: 4096)
         target.initialize(repeating: 0, count: 15)
         wanted.initialize(repeating: 0, count: 15)
         now.initialize(repeating: 0, count: 15)
@@ -185,6 +189,8 @@ final class Engine {
                     if c == 0 { peakL = max(peakL, abs(out)) }
                     if c == 1 || oc == 1 { peakR = max(peakR, abs(out)) }
                 }
+                ring[head & 4095] = (dst[f * oc] + dst[f * oc + min(1, oc - 1)]) * 0.5
+                head &+= 1
             }
             pos += n
         }
@@ -360,6 +366,43 @@ final class Model: ObservableObject {
         didSet { saveValue("theme", theme); applyTheme() }
     }
     let meter = Meter()
+    private var lastHead = 0
+    private let dft = vDSP_DFT_zop_CreateSetup(nil, 4096, .FORWARD)!
+
+    private func updateSpectrum() {
+        let n = 4096, head = engine.head
+        let live = !running.isEmpty && head != lastHead
+        lastHead = head
+        var re = [Float](repeating: 0, count: n)
+        let im = re
+        var outRe = re, outIm = re
+        if live {
+            for i in 0..<n {
+                let window = 0.5 - 0.5 * cos(2 * Float.pi * Float(i) / Float(n))
+                re[i] = engine.ring[(head + i) & (n - 1)] * window
+            }
+        }
+        vDSP_DFT_Execute(dft, re, im, &outRe, &outIm)
+        // по три столбика на каждую полосу
+        let values = (0..<bandCount * 3).map { k -> Float in
+            let lo = edge(Double(k) / 3 - 0.5), hi = edge(Double(k + 1) / 3 - 0.5)
+            let a = max(1, min(n / 2 - 1, Int(lo * Double(n) / rate)))
+            let b = max(a, min(n / 2 - 1, Int(hi * Double(n) / rate)))
+            var peak: Float = 0
+            for j in a...b { peak = max(peak, hypot(outRe[j], outIm[j])) }
+            let db = 20 * log10(max(peak * 4 / Float(n), 0.000001))
+            let old = k < meter.spectrum.count ? meter.spectrum[k] : 0
+            return max(0, min(1, (db + 70) / 70), old - 0.05)
+        }
+        if values != meter.spectrum { meter.spectrum = values }
+    }
+
+    // частота в точке p, где 0, 1, 2… — центры полос
+    private func edge(_ p: Double) -> Double {
+        let f = layouts[bandCount]!.map { log($0) }
+        let i = max(0, min(f.count - 2, Int(floor(p))))
+        return exp(f[i] + (f[i + 1] - f[i]) * (p - Double(i)))
+    }
 
     func applyTheme() {
         NSApplication.shared.appearance = theme == 1 ? NSAppearance(named: .aqua) : theme == 2 ? NSAppearance(named: .darkAqua) : nil
@@ -394,6 +437,7 @@ final class Model: ObservableObject {
         }
         engine.peakL = 0; engine.peakR = 0
         if new != meter.db { meter.db = new }
+        updateSpectrum()
     }
 
     init() {
@@ -494,7 +538,7 @@ struct ScaleLabels: View {
     }
 }
 
-final class Meter: ObservableObject { @Published var db: [Float] = [-60, -60] }
+final class Meter: ObservableObject { @Published var db: [Float] = [-60, -60]; @Published var spectrum: [Float] = [] }
 
 struct MeterView: View {
     @ObservedObject var meter: Meter
@@ -515,6 +559,20 @@ struct MeterView: View {
                 .frame(width: 42)
             }
         }
+    }
+}
+
+struct SpectrumView: View {
+    @ObservedObject var meter: Meter
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 1) {
+            ForEach(Array(meter.spectrum.enumerated()), id: \.offset) { _, v in
+                Rectangle().fill(Color.accentColor.opacity(0.35))
+                    .frame(maxWidth: .infinity).frame(height: CGFloat(v) * 220)
+            }
+        }
+        .frame(height: 220, alignment: .bottom)
+        .allowsHitTesting(false)   // не мешает двигать ползунки
     }
 }
 
@@ -553,6 +611,7 @@ struct MainView: View {
                 ScaleLabels()
                 Text(" ")
             }
+            HStack(spacing: 8) {
             ForEach(Array(layouts[m.bandCount]!.enumerated()), id: \.offset) { i, f in
                 VStack {
                     Text(String(format: "%+.1f", m.band(m.selected, i).wrappedValue))
@@ -562,6 +621,8 @@ struct MainView: View {
                 }
                 .frame(width: 38)
             }
+            }
+            .overlay(SpectrumView(meter: m.meter).padding(.horizontal, -4))
             MeterView(meter: m.meter).padding(.leading, 8)
         }
         .animation(.easeOut(duration: 0.2), value: m.selected)
